@@ -1,0 +1,138 @@
+name: 'SchemGuard — API Schema Drift Monitor'
+description: 'Detect breaking changes in OpenAPI specs. Blocks PRs that break API contracts.'
+author: 'sethclawd'
+branding:
+  icon: 'shield'
+  color: 'red'
+
+inputs:
+  spec:
+    description: 'Path to current OpenAPI spec file'
+    required: true
+  baseline:
+    description: 'Path to baseline OpenAPI spec file (the "known good" version)'
+    required: true
+  format:
+    description: 'Output format: human or json'
+    required: false
+    default: 'human'
+  fail-on-breaking:
+    description: 'Fail the check if breaking changes are detected'
+    required: false
+    default: 'true'
+  comment-on-pr:
+    description: 'Post a summary comment on the PR'
+    required: false
+    default: 'true'
+  node-version:
+    description: 'Node.js version to use'
+    required: false
+    default: '20'
+
+outputs:
+  has-breaking:
+    description: 'Whether breaking changes were detected (true/false)'
+    value: ${{ steps.diff.outputs.has-breaking }}
+  breaking-count:
+    description: 'Number of breaking changes'
+    value: ${{ steps.diff.outputs.breaking-count }}
+  total-changes:
+    description: 'Total number of changes detected'
+    value: ${{ steps.diff.outputs.total-changes }}
+  diff-output:
+    description: 'Full diff output text'
+    value: ${{ steps.diff.outputs.diff-output }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Install SchemGuard
+      shell: bash
+      run: npm install -g @sethclawd/schemaguard
+
+    - name: Run schema diff
+      id: diff
+      shell: bash
+      run: |
+        set +e
+
+        # Run diff in JSON mode to parse results
+        JSON_OUTPUT=$(schemaguard diff "${{ inputs.spec }}" "${{ inputs.baseline }}" --format json 2>&1)
+        EXIT_CODE=$?
+
+        # Parse results
+        BREAKING_COUNT=$(echo "$JSON_OUTPUT" | node -e "const d=require('fs').readFileSync('/dev/stdin','utf8'); try{const j=JSON.parse(d); console.log(j.breaking?.length||0)}catch{console.log(0)}")
+        TOTAL_CHANGES=$(echo "$JSON_OUTPUT" | node -e "const d=require('fs').readFileSync('/dev/stdin','utf8'); try{const j=JSON.parse(d); console.log(j.totalChanges||0)}catch{console.log(0)}")
+        HAS_BREAKING=$([ "$BREAKING_COUNT" -gt 0 ] && echo "true" || echo "false")
+
+        # Set outputs
+        echo "has-breaking=$HAS_BREAKING" >> $GITHUB_OUTPUT
+        echo "breaking-count=$BREAKING_COUNT" >> $GITHUB_OUTPUT
+        echo "total-changes=$TOTAL_CHANGES" >> $GITHUB_OUTPUT
+
+        # Run human-readable output for display
+        HUMAN_OUTPUT=$(schemaguard diff "${{ inputs.spec }}" "${{ inputs.baseline }}" --format human 2>&1)
+        
+        # Save full output (escape for multiline)
+        EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
+        echo "diff-output<<$EOF" >> $GITHUB_OUTPUT
+        echo "$HUMAN_OUTPUT" >> $GITHUB_OUTPUT
+        echo "$EOF" >> $GITHUB_OUTPUT
+
+        # Display in action log
+        echo "$HUMAN_OUTPUT"
+
+        # Store for PR comment
+        echo "$HUMAN_OUTPUT" > /tmp/schemaguard-output.txt
+        echo "$HAS_BREAKING" > /tmp/schemaguard-breaking.txt
+
+    - name: Comment on PR
+      if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        HAS_BREAKING=$(cat /tmp/schemaguard-breaking.txt)
+        DIFF_OUTPUT=$(cat /tmp/schemaguard-output.txt)
+
+        if [ "$HAS_BREAKING" = "true" ]; then
+          HEADER="## 🚨 SchemGuard: Breaking API Changes Detected"
+          EMOJI="❌"
+        elif [ "$(cat /tmp/schemaguard-breaking.txt)" = "false" ] && [ -s /tmp/schemaguard-output.txt ]; then
+          HEADER="## ✅ SchemGuard: API Changes Are Safe"
+          EMOJI="✅"
+        else
+          HEADER="## ✅ SchemGuard: No API Changes"
+          EMOJI="✅"
+        fi
+
+        COMMENT_BODY="$HEADER
+
+        <details>
+        <summary>$EMOJI View full diff</summary>
+
+        \`\`\`
+        $DIFF_OUTPUT
+        \`\`\`
+
+        </details>
+
+        ---
+        *Powered by [SchemGuard](https://github.com/sethclawd-prog/schemaguard) — API Schema Drift Monitor*"
+
+        gh pr comment ${{ github.event.pull_request.number }} --body "$COMMENT_BODY" || echo "Could not post PR comment"
+
+    - name: Fail on breaking changes
+      if: inputs.fail-on-breaking == 'true'
+      shell: bash
+      run: |
+        HAS_BREAKING=$(cat /tmp/schemaguard-breaking.txt)
+        if [ "$HAS_BREAKING" = "true" ]; then
+          echo "::error::SchemGuard detected breaking API changes. See diff output above."
+          exit 1
+        fi
